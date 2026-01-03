@@ -1,0 +1,1093 @@
+// ESP32-S3 PTT logger: Wi-Fi NTP time (Melbourne), CSV to microSD with daily rollover,
+// debounce + min-duration + running day_count.
+// CSV columns: date_ddmmyy,time_hms,day_count,duration_s
+// FEATURES: Always-available downloads, auto Wi-Fi reconnect, completed file marking, daily summary, IN-BROWSER FILE VIEWING
+// VERSION 4: CORS enabled + SD Card storage info
+// UPDATED FOR: Lonely Binary ESP32-S3 with External Antenna
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <time.h>
+#include <SPI.h>
+#include <SD.h>
+#include <HTTPClient.h>
+
+// ===== Device Identification (DEVICE 3) =====
+const char* DEVICE_NAME = "ED Paeds FOH PTT";
+const char* DEVICE_LOCATION = "Emergency Department – Paeds FOH PTT";
+
+// ===== Wi-Fi networks (will try in order) =====
+struct WiFiCredentials {
+  const char* ssid;
+  const char* password;
+};
+
+WiFiCredentials wifiNetworks[] = {
+  {"iPhone", "Juni2022!"},
+  {"TP-Link_2740", "60601922"}
+};
+
+const int numNetworks = sizeof(wifiNetworks) / sizeof(wifiNetworks[0]);
+
+// Melbourne timezone with DST (AEST/AEDT)
+const char* TZ_MEL = "AEST-10AEDT,M10.1.0,M4.1.0/3";
+const char* NTP1 = "pool.ntp.org";
+const char* NTP2 = "time.google.com";
+const char* NTP3 = "time.windows.com";
+
+// ===== ESP32-S3 SD pins (using VSPI/HSPI pins) =====
+// Standard SPI pins for ESP32-S3:
+// MOSI = GPIO11, MISO = GPIO13, SCK = GPIO12
+const int PIN_SD_CS = 10;    // Chip Select
+const int PIN_SD_MOSI = 11;  // MOSI (Master Out Slave In)
+const int PIN_SD_MISO = 13;  // MISO (Master In Slave Out)
+const int PIN_SD_SCK = 12;   // SCK (Serial Clock)
+
+// ===== PTT input =====
+const int PIN_PTT = 4;  // Changed from GPIO27 to GPIO4 for ESP32-S3
+const unsigned long DEBOUNCE_MS = 30;
+const unsigned long MIN_PRESS_MS = 80;
+
+// ===== Optional upload (leave empty to disable) =====
+const char* UPLOAD_URL = "";
+
+// ===== Wi-Fi and Web Server Settings =====
+WebServer server(80);
+bool webServerActive = false;
+unsigned long lastWiFiCheck = 0;
+const unsigned long WIFI_CHECK_INTERVAL = 60000;      // Check every 60 seconds
+const unsigned long WIFI_RECONNECT_INTERVAL = 60000;  // Try reconnect every 60 seconds
+
+// ===== State =====
+bool timeSynced = false;
+File logFile;
+String currentDateStr = "UNSYNCED";
+String previousDateStr = "";
+bool eventCountRestored = false;
+
+bool lastStableState;
+bool lastRawState;
+unsigned long lastChangeMs = 0;
+unsigned long pressStart   = 0;
+unsigned long eventCount   = 0;
+
+// ===== Summary Processing Structure =====
+struct DayStats {
+  int eventCount;
+  float shortestDuration;
+  float longestDuration;
+  float totalDuration;
+  float averageDuration;
+};
+
+// ===== Forward Declarations =====
+void processPTT();
+
+// ===== SD Card Info Helper =====
+String getSDCardInfo() {
+  String info = "";
+  
+  uint64_t cardSize = SD.cardSize();
+  uint64_t totalBytes = SD.totalBytes();
+  uint64_t usedBytes = SD.usedBytes();
+  
+  // Convert to MB for readability
+  float cardSizeMB = cardSize / (1024.0 * 1024.0);
+  float totalMB = totalBytes / (1024.0 * 1024.0);
+  float usedMB = usedBytes / (1024.0 * 1024.0);
+  float freeMB = totalMB - usedMB;
+  
+  info += "Total: " + String(cardSizeMB, 1) + " MB | ";
+  info += "Used: " + String(usedMB, 1) + " MB | ";
+  info += "Free: " + String(freeMB, 1) + " MB";
+  
+  return info;
+}
+
+// ===== Helpers =====
+bool wifiConnect(uint32_t timeoutMs = 15000) {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  
+  WiFi.mode(WIFI_STA);
+  
+  // Set WiFi to maximum transmit power (20.5 dBm for ESP32-S3)
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);  // Maximum safe power level
+  
+  for (int i = 0; i < numNetworks; i++) {
+    WiFi.disconnect(true);
+    delay(100);
+    
+    Serial.printf("Trying Wi-Fi network %d/%d: \"%s\" ", i+1, numNetworks, wifiNetworks[i].ssid);
+    WiFi.begin(wifiNetworks[i].ssid, wifiNetworks[i].password);
+    
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < timeoutMs) {
+      delay(300);
+      Serial.print(".");
+    }
+    
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("\nWi-Fi connected to \"%s\". IP: %s\n", wifiNetworks[i].ssid, WiFi.localIP().toString().c_str());
+      return true;
+    }
+    Serial.println(" failed.");
+  }
+  
+  Serial.println("All Wi-Fi networks failed.");
+  WiFi.disconnect(true);
+  return false;
+}
+
+bool syncTimeFromNTP(uint32_t waitMs = 8000) {
+  if (!WiFi.isConnected()) return false;
+  configTzTime(TZ_MEL, NTP1, NTP2, NTP3);
+  struct tm tmNow;
+  uint32_t t0 = millis();
+  while ((millis() - t0) < waitMs) {
+    if (getLocalTime(&tmNow)) return true;
+    delay(200);
+  }
+  return false;
+}
+
+String csvDateDDMMYY() {
+  if (!timeSynced) return "UNSYNCED";
+  struct tm t;
+  if (!getLocalTime(&t)) return "UNSYNCED";
+  char buf[12];
+  strftime(buf, sizeof(buf), "%d/%m/%y", &t);
+  return String(buf);
+}
+
+String csvTimeHMS() {
+  if (!timeSynced) return "UNSYNCED";
+  struct tm t;
+  if (!getLocalTime(&t)) return "UNSYNCED";
+  char buf[12];
+  strftime(buf, sizeof(buf), "%H:%M:%S", &t);
+  return String(buf);
+}
+
+String dateForFilename() {
+  if (!timeSynced) return "UNSYNCED";
+  struct tm t;
+  if (!getLocalTime(&t)) return "UNSYNCED";
+  char buf[12];
+  strftime(buf, sizeof(buf), "%d-%m-%y", &t);
+  return String(buf);
+}
+
+String extractDateFromFilename(String filename) {
+  int underscorePos = filename.indexOf('_');
+  if (underscorePos > 0) {
+    String dateStr = filename.substring(0, underscorePos);
+    dateStr.replace('-', '/');
+    return dateStr;
+  }
+  return "";
+}
+
+DayStats processCompletedFile(String filename) {
+  DayStats stats = {0, 999999.0, 0.0, 0.0, 0.0};
+  
+  File file = SD.open("/" + filename, FILE_READ);
+  if (!file) {
+    Serial.println("Failed to open file for analysis: " + filename);
+    return stats;
+  }
+  
+  String line;
+  bool headerSkipped = false;
+  
+  while (file.available()) {
+    line = file.readStringUntil('\n');
+    line.trim();
+    
+    if (!headerSkipped) {
+      headerSkipped = true;
+      continue;
+    }
+    
+    if (line.length() == 0) continue;
+    
+    int comma1 = line.indexOf(',');
+    int comma2 = line.indexOf(',', comma1 + 1);
+    int comma3 = line.indexOf(',', comma2 + 1);
+    
+    if (comma1 > 0 && comma2 > 0 && comma3 > 0) {
+      float duration = line.substring(comma3 + 1).toFloat();
+      
+      if (duration > 0) {
+        stats.eventCount++;
+        stats.totalDuration += duration;
+        
+        if (duration < stats.shortestDuration) {
+          stats.shortestDuration = duration;
+        }
+        
+        if (duration > stats.longestDuration) {
+          stats.longestDuration = duration;
+        }
+      }
+    }
+  }
+  
+  file.close();
+  
+  if (stats.eventCount > 0) {
+    stats.averageDuration = stats.totalDuration / stats.eventCount;
+    if (stats.shortestDuration == 999999.0) {
+      stats.shortestDuration = 0.0;
+    }
+  } else {
+    stats.shortestDuration = 0.0;
+  }
+  
+  return stats;
+}
+
+bool dateExistsInSummary(String summaryFilename, String dateToCheck) {
+  File summaryFile = SD.open(summaryFilename, FILE_READ);
+  if (!summaryFile) return false;
+  
+  String line;
+  bool headerSkipped = false;
+  
+  while (summaryFile.available()) {
+    line = summaryFile.readStringUntil('\n');
+    line.trim();
+    
+    if (!headerSkipped) {
+      headerSkipped = true;
+      continue;
+    }
+    
+    if (line.length() == 0) continue;
+    
+    int commaPos = line.indexOf(',');
+    if (commaPos > 0) {
+      String existingDate = line.substring(0, commaPos);
+      if (existingDate == dateToCheck) {
+        summaryFile.close();
+        return true;
+      }
+    }
+  }
+  
+  summaryFile.close();
+  return false;
+}
+
+void updateDailySummary() {
+  String deviceName = String(DEVICE_NAME);
+  deviceName.replace(" ", "_");
+  String summaryFilename = "/DAILY_SUMMARY_" + deviceName + ".csv";
+  
+  if (!SD.exists(summaryFilename)) {
+    File summaryFile = SD.open(summaryFilename, FILE_WRITE);
+    if (summaryFile) {
+      summaryFile.println("date_ddmmyy,number_of_events,shortest_duration_s,longest_duration_s,total_duration_s,average_duration_s");
+      summaryFile.close();
+      Serial.println("Created summary file: " + summaryFilename);
+    } else {
+      Serial.println("Failed to create summary file");
+      return;
+    }
+  }
+  
+  File root = SD.open("/");
+  if (!root) {
+    Serial.println("Failed to open root directory");
+    return;
+  }
+  
+  Serial.println("Scanning for completed files to add to summary...");
+  
+  File file = root.openNextFile();
+  while (file) {
+    if (!file.isDirectory()) {
+      String filename = String(file.name());
+      
+      if (filename.endsWith("_COMPLETED.csv") && filename.indexOf(deviceName) > 0) {
+        String dateStr = extractDateFromFilename(filename);
+        
+        if (dateStr.length() > 0) {
+          if (!dateExistsInSummary(summaryFilename, dateStr)) {
+            Serial.println("Processing completed file: " + filename);
+            
+            DayStats stats = processCompletedFile(filename);
+            
+            File summaryFile = SD.open(summaryFilename, FILE_APPEND);
+            if (summaryFile) {
+              String summaryLine = dateStr + "," +
+                                 String(stats.eventCount) + "," +
+                                 String(stats.shortestDuration, 1) + "," +
+                                 String(stats.longestDuration, 1) + "," +
+                                 String(stats.totalDuration, 1) + "," +
+                                 String(stats.averageDuration, 1);
+              
+              summaryFile.println(summaryLine);
+              summaryFile.close();
+              
+              Serial.printf("Added to summary - Date: %s, Events: %d, Total: %.1fs\n", 
+                          dateStr.c_str(), stats.eventCount, stats.totalDuration);
+            } else {
+              Serial.println("Failed to open summary file for writing");
+            }
+          } else {
+            Serial.println("Date " + dateStr + " already in summary, skipping");
+          }
+        }
+      }
+    }
+    file = root.openNextFile();
+  }
+  root.close();
+  
+  Serial.println("Summary update completed");
+}
+
+bool ensureLogFileOpen() {
+  String deviceName = String(DEVICE_NAME);
+  deviceName.replace(" ", "_");
+  String filename = "/" + dateForFilename() + "_" + deviceName + ".csv";
+  if (logFile && String(logFile.name()) == filename) return true;
+
+  if (logFile) logFile.close();
+
+  if (!SD.exists(filename)) {
+    logFile = SD.open(filename, FILE_WRITE);
+    if (!logFile) return false;
+    logFile.println("date_ddmmyy,time_hms,day_count,duration_s");
+    logFile.flush();
+    eventCount = 0;
+    eventCountRestored = true;
+    Serial.println("Created new daily file: " + filename);
+  } else {
+    if (!eventCountRestored) {
+      File readFile = SD.open(filename, FILE_READ);
+      if (readFile) {
+        String lastLine = "";
+        String line;
+        bool headerSkipped = false;
+        
+        while (readFile.available()) {
+          line = readFile.readStringUntil('\n');
+          line.trim();
+          
+          if (!headerSkipped) {
+            headerSkipped = true;
+            continue;
+          }
+          
+          if (line.length() > 0) {
+            lastLine = line;
+          }
+        }
+        readFile.close();
+        
+        if (lastLine.length() > 0) {
+          int comma1 = lastLine.indexOf(',');
+          int comma2 = lastLine.indexOf(',', comma1 + 1);
+          int comma3 = lastLine.indexOf(',', comma2 + 1);
+          
+          if (comma2 > 0 && comma3 > 0) {
+            String countStr = lastLine.substring(comma2 + 1, comma3);
+            eventCount = countStr.toInt();
+            Serial.printf("Restored event count from file: %lu\n", eventCount);
+          } else {
+            eventCount = 0;
+          }
+        } else {
+          eventCount = 0;
+        }
+        eventCountRestored = true;
+      }
+    }
+    
+    logFile = SD.open(filename, FILE_APPEND);
+    if (!logFile) return false;
+    
+    if (!eventCountRestored) {
+      Serial.println("Reopened existing file: " + filename);
+      eventCountRestored = true;
+    }
+  }
+  return true;
+}
+
+void markPreviousDayComplete() {
+  if (previousDateStr.length() == 0 || previousDateStr == "UNSYNCED") return;
+  
+  String deviceName = String(DEVICE_NAME);
+  deviceName.replace(" ", "_");
+  String oldFilename = "/" + previousDateStr + "_" + deviceName + ".csv";
+  String newFilename = "/" + previousDateStr + "_" + deviceName + "_COMPLETED.csv";
+  
+  if (SD.exists(oldFilename) && !SD.exists(newFilename)) {
+    bool wasOpen = false;
+    if (logFile && String(logFile.name()) == oldFilename) {
+      logFile.close();
+      wasOpen = true;
+    }
+    
+    File oldFile = SD.open(oldFilename, FILE_READ);
+    File newFile = SD.open(newFilename, FILE_WRITE);
+    
+    if (oldFile && newFile) {
+      while (oldFile.available()) {
+        newFile.write(oldFile.read());
+      }
+      newFile.close();
+      oldFile.close();
+      
+      SD.remove(oldFilename);
+      
+      Serial.println("Marked complete: " + newFilename);
+      
+      Serial.println("Updating daily summary for completed day...");
+      updateDailySummary();
+      
+      if (wasOpen) {
+        ensureLogFileOpen();
+      }
+    } else {
+      if (oldFile) oldFile.close();
+      if (newFile) newFile.close();
+      Serial.println("Failed to mark file complete: " + oldFilename);
+    }
+  }
+}
+
+void rollDayIfNeeded() {
+  String d = dateForFilename();
+  if (d != currentDateStr) {
+    if (currentDateStr != "UNSYNCED") {
+      previousDateStr = currentDateStr;
+      markPreviousDayComplete();
+    }
+    
+    currentDateStr = d;
+    eventCount = 0;
+    eventCountRestored = false;
+    if (logFile) logFile.close();
+    ensureLogFileOpen();
+    Serial.printf("Rolled to new day: %s (event count reset to 0)\n", d.c_str());
+  }
+}
+
+void tryUploadLine(const String& line) {
+  if (!UPLOAD_URL || strlen(UPLOAD_URL) == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClient client;
+  HTTPClient http;
+  if (http.begin(client, UPLOAD_URL)) {
+    http.addHeader("Content-Type", "text/plain; charset=utf-8");
+    int code = http.POST(line);
+    http.end();
+    if (code > 0) {
+      Serial.printf("Uploaded (%d): %s\n", code, line.c_str());
+    } else {
+      Serial.printf("Upload failed (%d)\n", code);
+    }
+  }
+}
+
+// ===== CORS Handler =====
+void handleCORS() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.send(204);
+}
+
+// ===== Web Server Functions =====
+void handleRoot() {
+  String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+  html += "<title>" + String(DEVICE_NAME) + "</title>";
+  html += "<style>";
+  html += "body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }";
+  html += "h1 { color: #333; }";
+  html += "h2 { color: #666; margin-top: 30px; }";
+  html += ".info { background: white; padding: 15px; border-radius: 5px; margin: 10px 0; }";
+  html += ".sd-info { background: #e3f2fd; padding: 12px; border-radius: 5px; margin: 10px 0; border-left: 4px solid #2196F3; }";
+  html += ".file-list { list-style: none; padding: 0; }";
+  html += ".file-item { background: white; padding: 12px; margin: 8px 0; border-radius: 5px; border-left: 4px solid #4CAF50; }";
+  html += ".file-item.summary { border-left-color: #2196F3; }";
+  html += ".file-item.completed { border-left-color: #FF9800; }";
+  html += ".file-item.live { border-left-color: #F44336; }";
+  html += "a { color: #2196F3; text-decoration: none; margin-right: 15px; }";
+  html += "a:hover { text-decoration: underline; }";
+  html += ".badge { display: inline-block; padding: 3px 8px; border-radius: 3px; font-size: 12px; font-weight: bold; margin-left: 10px; }";
+  html += ".badge.summary { background: #2196F3; color: white; }";
+  html += ".badge.completed { background: #FF9800; color: white; }";
+  html += ".badge.live { background: #F44336; color: white; }";
+  html += ".actions { margin-top: 20px; }";
+  html += ".btn { display: inline-block; padding: 10px 20px; background: #4CAF50; color: white; border-radius: 5px; margin: 5px; text-decoration: none; }";
+  html += ".btn:hover { background: #45a049; }";
+  html += "</style></head><body>";
+  
+  html += "<h1>" + String(DEVICE_NAME) + "</h1>";
+  html += "<h2>" + String(DEVICE_LOCATION) + "</h2>";
+  
+  html += "<div class='info'>";
+  html += "<p><strong>Device:</strong> ESP32-S3 (Lonely Binary)</p>";
+  html += "<p><strong>Device IP:</strong> " + WiFi.localIP().toString() + "</p>";
+  html += "<p><strong>Connected to:</strong> " + String(WiFi.SSID()) + "</p>";
+  html += "<p><strong>Current Date:</strong> " + currentDateStr + "</p>";
+  html += "<p><strong>Events Today:</strong> " + String(eventCount) + "</p>";
+  html += "</div>";
+  
+  // SD Card Information - CRITICAL FOR DASHBOARD
+  html += "<div class='sd-info'>";
+  html += "<p><strong>💾 SD Card Storage:</strong> " + getSDCardInfo() + "</p>";
+  html += "</div>";
+  
+  html += "<h2>Available CSV Files:</h2>";
+  html += "<ul class='file-list'>";
+  
+  File root = SD.open("/");
+  if (root) {
+    File file = root.openNextFile();
+    while (file) {
+      if (!file.isDirectory()) {
+        String filename = file.name();
+        if (filename.startsWith("/")) {
+          filename = filename.substring(1);
+        }
+        
+        if (filename.endsWith(".csv")) {
+          String fileClass = "file-item";
+          String badge = "";
+          
+          if (filename.indexOf("DAILY_SUMMARY") >= 0) {
+            fileClass += " summary";
+            badge = "<span class='badge summary'>SUMMARY</span>";
+          } else if (filename.indexOf("COMPLETED") >= 0) {
+            fileClass += " completed";
+            badge = "<span class='badge completed'>FINAL</span>";
+          } else {
+            String deviceName = String(DEVICE_NAME);
+            deviceName.replace(" ", "_");
+            String currentFileName = currentDateStr + "_" + deviceName + ".csv";
+            if (filename == currentFileName) {
+              fileClass += " live";
+              badge = "<span class='badge live'>LIVE</span>";
+            }
+          }
+          
+          html += "<li class='" + fileClass + "'>";
+          html += "<strong>" + filename + "</strong>" + badge;
+          html += "<br><a href='/view?file=" + filename + "'>👁️ View</a>";
+          html += "<a href='/download?file=" + filename + "'>⬇️ Download</a>";
+          
+          // Add delete button for completed files only (not live or summary files)
+          if (filename.indexOf("COMPLETED") >= 0) {
+            html += "<a href='#' onclick=\"deleteFile('" + filename + "'); return false;\" style='color: #dc3545;'>🗑️ Delete</a>";
+          }
+          
+          html += "<span style='color: #999; font-size: 12px;'>(" + String(file.size()) + " bytes)</span>";
+          html += "</li>";
+        }
+      }
+      file = root.openNextFile();
+    }
+    root.close();
+  }
+  
+  html += "</ul>";
+  
+  html += "<div class='actions'>";
+  html += "<h3>Actions:</h3>";
+  html += "<a href='/updatesummary' class='btn'>🔄 Update Summary with Historical Data</a>";
+  html += "</div>";
+  
+  // JavaScript for delete confirmation
+  html += "<script>";
+  html += "function deleteFile(filename) {";
+  html += "  if (confirm('Are you sure you want to delete ' + filename + '? This cannot be undone!')) {";
+  html += "    fetch('/delete?file=' + encodeURIComponent(filename))";
+  html += "      .then(response => response.text())";
+  html += "      .then(data => { alert(data); location.reload(); })";
+  html += "      .catch(err => alert('Error: ' + err));";
+  html += "  }";
+  html += "}";
+  html += "</script>";
+  
+  html += "</body></html>";
+  
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "text/html", html);
+}
+
+void handleView() {
+  String filename = server.arg("file");
+  if (filename == "") {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(400, "text/plain", "Missing file parameter");
+    return;
+  }
+  
+  if (filename.startsWith("/")) {
+    filename = filename.substring(1);
+  }
+  
+  if (!filename.endsWith(".csv")) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(403, "text/plain", "Only CSV files allowed");
+    return;
+  }
+  
+  String filepath = "/" + filename;
+  if (!SD.exists(filepath)) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(404, "text/plain", "File not found: " + filepath);
+    return;
+  }
+  
+  bool wasCurrentFile = false;
+  if (logFile && String(logFile.name()) == filepath) {
+    logFile.close();
+    wasCurrentFile = true;
+  }
+  
+  File file = SD.open(filepath, FILE_READ);
+  if (!file) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(500, "text/plain", "Cannot open file");
+    if (wasCurrentFile) ensureLogFileOpen();
+    return;
+  }
+  
+  String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+  html += "<title>View: " + filename + "</title>";
+  html += "<style>";
+  html += "body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }";
+  html += "h1 { color: #333; }";
+  html += ".controls { margin: 20px 0; }";
+  html += "a.btn { display: inline-block; padding: 10px 20px; background: #4CAF50; color: white; text-decoration: none; border-radius: 5px; margin-right: 10px; }";
+  html += "a.btn:hover { background: #45a049; }";
+  html += "a.btn.secondary { background: #2196F3; }";
+  html += "a.btn.secondary:hover { background: #0b7dda; }";
+  html += "table { border-collapse: collapse; width: 100%; background: white; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }";
+  html += "th { background: #4CAF50; color: white; padding: 12px; text-align: left; position: sticky; top: 0; }";
+  html += "td { padding: 10px; border-bottom: 1px solid #ddd; }";
+  html += "tr:hover { background: #f5f5f5; }";
+  html += ".row-count { color: #999; font-size: 14px; margin: 10px 0; }";
+  html += "</style></head><body>";
+  
+  html += "<h1>📄 " + filename + "</h1>";
+  html += "<div class='controls'>";
+  html += "<a href='/' class='btn'>← Back to Files</a>";
+  html += "<a href='/download?file=" + filename + "' class='btn secondary'>⬇️ Download CSV</a>";
+  html += "</div>";
+  
+  String line;
+  bool isHeader = true;
+  int rowCount = 0;
+  
+  html += "<table>";
+  
+  while (file.available()) {
+    line = file.readStringUntil('\n');
+    line.trim();
+    
+    if (line.length() == 0) continue;
+    
+    processPTT();
+    
+    if (isHeader) {
+      html += "<tr>";
+      int start = 0;
+      int commaPos;
+      while ((commaPos = line.indexOf(',', start)) != -1) {
+        html += "<th>" + line.substring(start, commaPos) + "</th>";
+        start = commaPos + 1;
+      }
+      html += "<th>" + line.substring(start) + "</th>";
+      html += "</tr>";
+      isHeader = false;
+    } else {
+      html += "<tr>";
+      int start = 0;
+      int commaPos;
+      while ((commaPos = line.indexOf(',', start)) != -1) {
+        html += "<td>" + line.substring(start, commaPos) + "</td>";
+        start = commaPos + 1;
+      }
+      html += "<td>" + line.substring(start) + "</td>";
+      html += "</tr>";
+      rowCount++;
+    }
+    
+    if (rowCount % 20 == 0) {
+      delay(1);
+    }
+  }
+  
+  html += "</table>";
+  html += "<p class='row-count'>Total rows: " + String(rowCount) + "</p>";
+  html += "</body></html>";
+  
+  file.close();
+  
+  if (wasCurrentFile) {
+    ensureLogFileOpen();
+  }
+  
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "text/html", html);
+  Serial.println("File viewed: " + filename);
+}
+
+void handleUpdateSummary() {
+  String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+  html += "<title>Updating Summary</title>";
+  html += "<style>";
+  html += "body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }";
+  html += ".message { background: white; padding: 20px; border-radius: 5px; border-left: 4px solid #4CAF50; }";
+  html += "a { color: #2196F3; text-decoration: none; }";
+  html += "a:hover { text-decoration: underline; }";
+  html += "</style></head><body>";
+  html += "<div class='message'>";
+  html += "<h1>🔄 Updating Daily Summary</h1>";
+  html += "<p>Processing all completed files... Please wait.</p>";
+  html += "<p>Check serial monitor for detailed progress.</p>";
+  html += "<p><a href='/'>← Back to main page</a></p>";
+  html += "</div></body></html>";
+  
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "text/html", html);
+  
+  updateDailySummary();
+}
+
+void handleDownload() {
+  String filename = server.arg("file");
+  if (filename == "") {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(400, "text/plain", "Missing file parameter");
+    return;
+  }
+  
+  if (filename.startsWith("/")) {
+    filename = filename.substring(1);
+  }
+  
+  if (!filename.endsWith(".csv")) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(403, "text/plain", "Only CSV files allowed");
+    return;
+  }
+  
+  String filepath = "/" + filename;
+  if (!SD.exists(filepath)) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(404, "text/plain", "File not found: " + filepath);
+    return;
+  }
+  
+  bool wasCurrentFile = false;
+  if (logFile && String(logFile.name()) == filepath) {
+    logFile.close();
+    wasCurrentFile = true;
+  }
+  
+  File file = SD.open(filepath, FILE_READ);
+  if (!file) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(500, "text/plain", "Cannot open file");
+    if (wasCurrentFile) ensureLogFileOpen();
+    return;
+  }
+  
+  server.sendHeader("Content-Disposition", "attachment; filename=" + filename);
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  
+  WiFiClient client = server.client();
+  const size_t CHUNK_SIZE = 1024;
+  uint8_t buffer[CHUNK_SIZE];
+  
+  server.setContentLength(file.size());
+  server.send(200, "text/csv", "");
+  
+  Serial.println("Starting download: " + filename);
+  
+  while (file.available()) {
+    size_t bytesRead = file.readBytes((char*)buffer, CHUNK_SIZE);
+    client.write(buffer, bytesRead);
+    
+    processPTT();
+    
+    delay(1);
+  }
+  
+  file.close();
+  
+  if (wasCurrentFile) {
+    ensureLogFileOpen();
+  }
+  
+  Serial.println("Download completed: " + filename);
+}
+
+// ===== DELETE FILE HANDLER =====
+void handleDelete() {
+  String filename = server.arg("file");
+  if (filename == "") {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(400, "text/plain", "Missing file parameter");
+    return;
+  }
+  
+  if (filename.startsWith("/")) {
+    filename = filename.substring(1);
+  }
+  
+  if (!filename.endsWith(".csv")) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(403, "text/plain", "Only CSV files can be deleted");
+    return;
+  }
+  
+  String filepath = "/" + filename;
+  
+  // Prevent deletion of current live file
+  String deviceName = String(DEVICE_NAME);
+  deviceName.replace(" ", "_");
+  String currentFileName = "/" + currentDateStr + "_" + deviceName + ".csv";
+  
+  if (filepath == currentFileName) {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(403, "text/plain", "Cannot delete the current live file");
+    return;
+  }
+  
+  // Close file if it's open
+  if (logFile && String(logFile.name()) == filepath) {
+    logFile.close();
+  }
+  
+  if (SD.exists(filepath)) {
+    if (SD.remove(filepath)) {
+      Serial.println("Deleted file: " + filename);
+      server.sendHeader("Access-Control-Allow-Origin", "*");
+      server.send(200, "text/plain", "File deleted successfully: " + filename);
+    } else {
+      Serial.println("Failed to delete: " + filename);
+      server.sendHeader("Access-Control-Allow-Origin", "*");
+      server.send(500, "text/plain", "Failed to delete file");
+    }
+  } else {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(404, "text/plain", "File not found: " + filename);
+  }
+}
+
+void startWebServer() {
+  if (webServerActive) return;
+  
+  server.on("/", handleRoot);
+  server.on("/view", handleView);
+  server.on("/download", handleDownload);
+  server.on("/delete", handleDelete);
+  server.on("/updatesummary", handleUpdateSummary);
+  
+  // CORS OPTIONS handlers
+  server.on("/", HTTP_OPTIONS, handleCORS);
+  server.on("/view", HTTP_OPTIONS, handleCORS);
+  server.on("/download", HTTP_OPTIONS, handleCORS);
+  server.on("/delete", HTTP_OPTIONS, handleCORS);
+  server.on("/updatesummary", HTTP_OPTIONS, handleCORS);
+  
+  server.onNotFound([]() {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(404, "text/plain", "Page not found");
+  });
+  
+  server.begin();
+  webServerActive = true;
+  Serial.println("Web server started on http://" + WiFi.localIP().toString());
+  Serial.println("CORS enabled for web app integration");
+  Serial.println("SD Card Info: " + getSDCardInfo());
+}
+
+void stopWebServer() {
+  if (!webServerActive) return;
+  server.stop();
+  webServerActive = false;
+  Serial.println("Web server stopped");
+}
+
+void checkWiFiAndServer() {
+  unsigned long now = millis();
+  
+  if (now - lastWiFiCheck < WIFI_CHECK_INTERVAL) return;
+  lastWiFiCheck = now;
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!webServerActive) {
+      startWebServer();
+      Serial.println("Web server available at: http://" + WiFi.localIP().toString());
+    }
+    
+    if (!timeSynced) {
+      if (syncTimeFromNTP()) {
+        timeSynced = true;
+        currentDateStr = dateForFilename();
+        Serial.printf("Time synced. Device: %s, Today: %s\n", DEVICE_NAME, currentDateStr.c_str());
+      }
+    }
+  } else {
+    if (webServerActive) {
+      stopWebServer();
+    }
+    
+    static unsigned long lastReconnectTry = 0;
+    if (now - lastReconnectTry > WIFI_RECONNECT_INTERVAL) {
+      lastReconnectTry = now;
+      Serial.println("Attempting Wi-Fi reconnection...");
+      wifiConnect(10000);
+    }
+  }
+}
+
+// ===== PTT Processing Function =====
+void processPTT() {
+  bool raw = digitalRead(PIN_PTT);
+  unsigned long nowMs = millis();
+
+  if (raw != lastRawState) {
+    lastRawState = raw;
+    lastChangeMs = nowMs;
+  }
+
+  if ((nowMs - lastChangeMs) >= DEBOUNCE_MS && lastStableState != lastRawState) {
+    lastStableState = lastRawState;
+
+    if (lastStableState == LOW) {
+      pressStart = nowMs;
+      Serial.print(csvDateDDMMYY());
+      Serial.print(" ");
+      Serial.print(csvTimeHMS());
+      Serial.println("  PTT pressed");
+    } else {
+      if (pressStart > 0) {
+        unsigned long durMs = nowMs - pressStart;
+        pressStart = 0;
+
+        if (durMs >= MIN_PRESS_MS) {
+          eventCount++;
+          float sec = durMs / 1000.0f;
+
+          Serial.print(csvDateDDMMYY());
+          Serial.print(" ");
+          Serial.print(csvTimeHMS());
+          Serial.print("  PTT released after ");
+          Serial.print(sec, 1);
+          Serial.print(" s  |  Count: ");
+          Serial.println(eventCount);
+
+          String line = csvDateDDMMYY() + "," +
+                        csvTimeHMS()   + "," +
+                        String(eventCount) + "," +
+                        String(sec, 1);
+
+          if (ensureLogFileOpen()) {
+            logFile.println(line);
+            logFile.flush();
+            Serial.println("  -> Logged to SD");
+          }
+
+          if (UPLOAD_URL && strlen(UPLOAD_URL) > 0 && WiFi.status() == WL_CONNECTED) {
+            tryUploadLine(line);
+          }
+        } else {
+          Serial.print(csvDateDDMMYY());
+          Serial.print(" ");
+          Serial.println(csvTimeHMS() + String("  (ignored short)"));
+        }
+      }
+    }
+  }
+}
+
+// ===== Setup =====
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  pinMode(PIN_PTT, INPUT_PULLUP);
+  bool now = digitalRead(PIN_PTT);
+  lastStableState = now;
+  lastRawState    = now;
+
+  // Initialize SPI with custom pins for ESP32-S3
+  SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+  
+  if (!SD.begin(PIN_SD_CS)) {
+    Serial.println("SD init FAILED.");
+    Serial.println("Check SD card connections:");
+    Serial.printf("  CS   = GPIO%d\n", PIN_SD_CS);
+    Serial.printf("  MOSI = GPIO%d\n", PIN_SD_MOSI);
+    Serial.printf("  MISO = GPIO%d\n", PIN_SD_MISO);
+    Serial.printf("  SCK  = GPIO%d\n", PIN_SD_SCK);
+  } else {
+    Serial.println("SD init OK.");
+    Serial.println("SD Card Info: " + getSDCardInfo());
+  }
+
+  if (wifiConnect()) {
+    if (syncTimeFromNTP()) {
+      timeSynced = true;
+      currentDateStr = dateForFilename();
+      Serial.printf("Time synced. Device: %s, Today: %s\n", DEVICE_NAME, currentDateStr.c_str());
+    } else {
+      Serial.println("NTP failed. Will retry...");
+      currentDateStr = "UNSYNCED";
+    }
+    startWebServer();
+  } else {
+    currentDateStr = "UNSYNCED";
+  }
+
+  ensureLogFileOpen();
+  Serial.println("========================================");
+  Serial.println("ESP32-S3 PTT Logger Ready");
+  Serial.println("========================================");
+  Serial.println("Device: " + String(DEVICE_NAME));
+  Serial.println("Location: " + String(DEVICE_LOCATION));
+  Serial.println("Board: Lonely Binary ESP32-S3 (External Antenna)");
+  Serial.println("WiFi TX Power: 19.5 dBm (Maximum)");
+  Serial.println("CSV format: date_ddmmyy,time_hms,day_count,duration_s");
+  Serial.println("Web server will auto-start when Wi-Fi connects");
+  Serial.printf("Starting event count: %lu\n", eventCount);
+  Serial.printf("PTT Input: GPIO%d\n", PIN_PTT);
+  Serial.println("========================================");
+  
+  if (SD.begin(PIN_SD_CS)) {
+    Serial.println("Checking for historical data to add to summary...");
+    updateDailySummary();
+  }
+}
+
+// ===== Loop =====
+void loop() {
+  processPTT();
+  
+  if (webServerActive) {
+    server.handleClient();
+  }
+  
+  checkWiFiAndServer();
+
+  static unsigned long lastHK = 0;
+  unsigned long nowMs = millis();
+  if (nowMs - lastHK > 10000) {
+    lastHK = nowMs;
+    rollDayIfNeeded();
+  }
+
+  delay(2);
+}
